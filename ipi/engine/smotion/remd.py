@@ -1,6 +1,8 @@
 """Holds the algorithms to perform replica exchange.
 
 Algorithms implemented by Robert Meissner and Riccardo Petraglia, 2016
+Fluctuation-rescaled replica exchange path-integral molecular dynamics (frREPIMD)
+implemented by Jan-Niklas Mohr and Mariana Rossi, 2026
 """
 
 # This file is part of i-PI.
@@ -12,6 +14,7 @@ import numpy as np
 
 from ipi.utils.array_backend import xp
 import time
+from time import perf_counter
 
 from ipi.engine.smotion import Smotion
 from ipi.engine.ensembles import ensemble_swap
@@ -79,9 +82,25 @@ class ReplicaExchange(Smotion):
             temperature: activate temperature replica exchange
             hamiltonian: activate hamiltonian replica exchange
             bias: activate hamiltonian replica exchange ***not yet implemented
+        srescale: activate fluctuation-rescaled replica exchange (frREPIMD).
+            The bead fluctuations around the centroid are rescaled to the new
+            temperature before the acceptance test, which removes the spring
+            term from the acceptance criterion. Requires a force evaluation for
+            every attempted pair.
+            If False, standard REMD is performed and all pairs are attempted.
+        frac_rand: only used with srescale. Probability of using random pairs
+            instead of nearest-neighbour pairs in temperature space.
     """
 
-    def __init__(self, stride=1.0, repindex=None, krescale=True, swapfile="PARATEMP"):
+    def __init__(
+        self,
+        stride=1.0,
+        repindex=None,
+        krescale=True,
+        swapfile="PARATEMP",
+        srescale=False,
+        frac_rand=0.0,
+    ):
         """Initialises REMD.
 
         Args:
@@ -94,6 +113,9 @@ class ReplicaExchange(Smotion):
         self.rescalekin = krescale
         # replica exchange options
         self.stride = stride
+        # @frREPIMD: fluctuation rescaling and pairing scheme
+        self.srescale = srescale
+        self.frac_rand = frac_rand
 
         if repindex is None:
             self.repindex = np.zeros(0, int)
@@ -113,10 +135,33 @@ class ReplicaExchange(Smotion):
                     "Size of replica index does not match number of systems replicas"
                 )
 
+        if self.srescale:
+            if not (0.0 <= float(self.frac_rand) <= 1.0):
+                raise ValueError("frac_rand must be between 0 and 1.")
+            info(
+                " @ REMD: fluctuation-rescaled replica exchange (frREPIMD), "
+                "attempt probability per pair %f, random pairing probability %f"
+                % (1.0 / self.stride if self.stride > 0 else 0.0, self.frac_rand),
+                verbosity.low,
+            )
+        elif self.frac_rand != 0.0:
+            info(
+                " @ REMD: frac_rand is only used with srescale=True and is ignored.",
+                verbosity.low,
+            )
+
         self.sf = self.output_maker.get_output(self.swapfile)
 
     def step(self, step=None):
         """Tries to exchange replica."""
+
+        if self.srescale:
+            self.step_srescale(step)
+        else:
+            self.step_remd(step)
+
+    def step_remd(self, step=None):
+        """Standard REMD: tries to exchange all pairs, sequentially."""
 
         if self.stride <= 0.0:
             return
@@ -236,5 +281,265 @@ class ReplicaExchange(Smotion):
         info(
             "# REMD step evaluated in %f (%f eval, %f swap) sec."
             % (time.time() - t_start, t_eval, t_swap),
+            verbosity.debug,
+        )
+
+    def make_pairs_srescale(self):
+        """@frREPIMD: builds disjoint pairs in temperature-index space.
+
+        With probability frac_rand, random disjoint pairs are used, otherwise
+        nearest-neighbour pairs (0,1), (2,3), ... or (1,2), (3,4), ...
+        Pairs must be disjoint, since all pairs are prepared before any
+        acceptance test is made.
+        """
+
+        N = len(self.syslist)
+        temp_to_sys = np.argsort(self.repindex)
+
+        # no random number is drawn for frac_rand = 0, so that pure NN runs
+        # use the same random number sequence as before
+        if self.frac_rand > 0.0 and self.prng.u < self.frac_rand:
+            # random disjoint pairs in temperature-index space
+            temp_idx = np.arange(N)
+            self.prng.shuffle(temp_idx)
+            temp_pairs = [(temp_idx[k], temp_idx[k + 1]) for k in range(0, N - 1, 2)]
+        else:
+            # nearest neighbours in temperature-index space
+            if self.prng.u < 0.5:
+                temp_pairs = [(k, k + 1) for k in range(0, N - 1, 2)]
+            else:
+                temp_pairs = [(k, k + 1) for k in range(1, N - 1, 2)]
+
+        return [(temp_to_sys[a], temp_to_sys[b]) for a, b in temp_pairs]
+
+    def step_srescale(self, step=None):
+        """@frREPIMD: fluctuation-rescaled replica exchange.
+
+        The bead fluctuations around the centroid are rescaled according to
+        the new temperatures before the acceptance test. This removes the
+        spring term from the acceptance criterion, as well as the kinetic
+        contribution due to kinetic rescaling, so that the acceptance criterion
+        solely depends on the potential energy differences between the scaled
+        and original states.
+        """
+
+        if self.stride <= 0.0:
+            return
+
+        info(f"\nTrying to exchange replicas on STEP {step}", verbosity.debug)
+
+        t_start = perf_counter()
+        t_pairs = 0.0  # Pair-List Construction
+        t_prep = 0.0  # Coordinate and Kinetic Energy Scaling and Ensemble Swap
+        t_queue = 0.0  # Force-Queue (Phase 2)
+        t_eval = 0.0  # Force-Evaluation + Acceptance (Phase 3)
+        t_swap = 0.0  # Restore if rejected
+
+        fxc = False
+        sl = self.syslist
+
+        # create list of disjoint pairs in temperature-index space
+        t_pairs -= perf_counter()
+        pairs = self.make_pairs_srescale()
+        t_pairs += perf_counter()
+
+        # Phase 1: Prepare all pairs, dump states, and apply scaling to the coordinates and momenta
+        t_prep -= perf_counter()
+
+        pair_data = []
+
+        # loop over all created pairs
+        for i, j in pairs:
+            if 1.0 / self.stride < self.prng.u:
+                continue  # tries a swap with probability 1/stride
+
+            # clone original state including beads, cells and forces
+            dbeadsi = sl[i].beads.clone()
+            dcelli = sl[i].cell.clone()
+            dbeadsj = sl[j].beads.clone()
+            dcellj = sl[j].cell.clone()
+            oldfi = sl[i].forces.dump_state()
+            oldfj = sl[j].forces.dump_state()
+
+            # save original temperatures, energies and lpens for later use in acceptance criterion
+            ti = sl[i].ensemble.temp
+            tj = sl[j].ensemble.temp
+            eci = sl[i].ensemble.econs
+            ecj = sl[j].ensemble.econs
+            lpensi = sl[i].ensemble.lpens
+            lpensj = sl[j].ensemble.lpens
+
+            # copy coordinates and centroids, w/o dependency
+            qi = xp.asarray(sl[i].beads.q, copy=True)
+            qj = xp.asarray(sl[j].beads.q, copy=True)
+            qi_centroid = xp.asarray(sl[i].beads.qc, copy=True)
+            qj_centroid = xp.asarray(sl[j].beads.qc, copy=True)
+
+            # rescale bead fluctuations around the centroid according to the new temperatures
+            qi_scaled = qi_centroid + (ti / tj) ** 0.5 * (qi - qi_centroid)
+            qj_scaled = qj_centroid + (tj / ti) ** 0.5 * (qj - qj_centroid)
+
+            # set rescaled coordinates
+            sl[i].beads.q = qi_scaled
+            sl[j].beads.q = qj_scaled
+
+            # access nm.qnm to have correct normal modes after the coordinate changes and before the swap
+            _ = sl[i].nm.qnm
+            _ = sl[j].nm.qnm
+
+            # cell momentum scales have to be computed before the swap
+            pair = (sl[i], sl[j])
+            cell_scales = [cell_momentum_scale(s) for s in pair]
+
+            # swap ensembles
+            ensemble_swap(sl[i].ensemble, sl[j].ensemble)
+
+            # access nm.qnm and omegak again to be sure everything is up to date
+            _ = sl[i].nm.qnm
+            _ = sl[j].nm.qnm
+            _ = sl[i].nm.omegak
+            _ = sl[j].nm.omegak
+
+            # rescale momenta to match the new temperatures if desired
+            if self.rescalekin:
+                sl[i].beads.p_ *= np.sqrt(tj / ti)
+                sl[j].beads.p_ *= np.sqrt(ti / tj)
+                rescale_cell_momenta(pair, cell_scales)
+            # handle also barostats for NPT
+            try:
+                bjh = xp.asarray(sl[j].motion.barostat.h0.h, copy=True)
+                sl[j].motion.barostat.h0.h_[:] = sl[i].motion.barostat.h0.h[:]
+                sl[i].motion.barostat.h0.h_[:] = bjh
+            except AttributeError:
+                pass
+
+            # store all relevant data for the acceptance test and for restoring in case of rejection
+            pair_data.append(
+                (
+                    i,
+                    j,
+                    ti,
+                    tj,
+                    eci,
+                    ecj,
+                    lpensi,
+                    lpensj,
+                    dbeadsi,
+                    dcelli,
+                    dbeadsj,
+                    dcellj,
+                    oldfi,
+                    oldfj,
+                )
+            )
+        t_prep += perf_counter()
+
+        # Phase 2: Queue force evaluations for all pairs for better parallelization and load balancing
+        t_queue -= perf_counter()
+        for i, j, *_ in pair_data:
+            sl[i].forces.queue()
+            sl[j].forces.queue()
+        t_queue += perf_counter()
+
+        # Phase 3: Gather forces, compute acceptance probabilities, and finalize swaps
+        for (
+            i,
+            j,
+            ti,
+            tj,
+            eci,
+            ecj,
+            lpensi,
+            lpensj,
+            dbeadsi,
+            dcelli,
+            dbeadsj,
+            dcellj,
+            oldfi,
+            oldfj,
+        ) in pair_data:
+
+            t_eval -= perf_counter()
+            newpensi = sl[i].ensemble.lpens
+            newpensj = sl[j].ensemble.lpens
+
+            pxc = float((newpensi + newpensj) - (lpensi + lpensj))
+            t_eval += perf_counter()
+
+            # accept if metropolis criterion is satisfied
+            if pxc > np.log(self.prng.u):
+                t_eval -= perf_counter()
+                info(
+                    f" @ frREPIMD: SWAP ACCEPTED BETWEEN replicas {i:5d} and {j:5d}.",
+                    verbosity.high,
+                )
+
+                # the momenta of GLE thermostats are mass-scaled, with variance kB T
+                gle_scale(sl[i], np.sqrt(tj / ti))
+                gle_scale(sl[j], np.sqrt(ti / tj))
+
+                # we just have to carry on with the swapped ensembles, but we also keep track of the changes in econs
+                sl[i].ensemble.eens += eci - sl[i].ensemble.econs
+                sl[j].ensemble.eens += ecj - sl[j].ensemble.econs
+
+                # swap indices in replica index list to keep track of the swaps
+                self.repindex[i], self.repindex[j] = (
+                    self.repindex[j],
+                    self.repindex[i],
+                )
+                fxc = True
+                t_eval += perf_counter()
+            # reject if not and restore the original states
+            else:
+                t_swap -= perf_counter()
+                info(
+                    f" @ frREPIMD: SWAP REJECTED BETWEEN replicas {i:5d} and {j:5d}.",
+                    verbosity.high,
+                )
+
+                # swap ensembles back to restore original temperatures and other parameters
+                pair = (sl[i], sl[j])
+                cell_scales = [cell_momentum_scale(s) for s in pair]
+                ensemble_swap(sl[i].ensemble, sl[j].ensemble)
+
+                # rescale momenta back
+                if self.rescalekin:
+                    sl[i].beads.p_ *= np.sqrt(ti / tj)
+                    sl[j].beads.p_ *= np.sqrt(tj / ti)
+                    rescale_cell_momenta(pair, cell_scales)
+
+                try:
+                    bjh = xp.asarray(sl[j].motion.barostat.h0.h, copy=True)
+                    sl[j].motion.barostat.h0.h_[:] = sl[i].motion.barostat.h0.h[:]
+                    sl[i].motion.barostat.h0.h_[:] = bjh
+                except AttributeError:
+                    pass
+
+                # restore original states, including beads, cells and forces
+                sl[i].beads.q = dbeadsi.q
+                sl[j].beads.q = dbeadsj.q
+                # prevent that the MD integrator sees something tainted, avoids unnecessary force calls
+                _ = sl[i].nm.qnm
+                _ = sl[j].nm.qnm
+                _ = sl[i].beads.qc
+                _ = sl[j].beads.qc
+                sl[i].cell.h = dcelli.h
+                sl[j].cell.h = dcellj.h
+                sl[i].forces.load_state(oldfi)
+                sl[j].forces.load_state(oldfj)
+                t_swap += perf_counter()
+
+        if (
+            fxc
+        ):  # write replica indices to PARATEMP file if at least one exchange has been made
+            self.sf.write(f"{step:10d}")
+            for idx in self.repindex:
+                self.sf.write(f" {idx:5d}")
+            self.sf.write("\n")
+            self.sf.force_flush()
+
+        info(
+            "# frREPIMD step evaluated in %f (%f pairs, %f prep, %f queue, %f eval, %f swap) sec."
+            % (perf_counter() - t_start, t_pairs, t_prep, t_queue, t_eval, t_swap),
             verbosity.debug,
         )

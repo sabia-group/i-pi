@@ -51,6 +51,30 @@ class InputReplicaExchange(InputDictionary):
                 "help": "Rescale kinetic energy upon exchanges.",
             },
         ),
+        "srescale": (
+            InputValue,
+            {
+                "dtype": bool,
+                "default": False,
+                "help": "Use fluctuation-rescaled replica exchange (frREPIMD). "
+                "The bead fluctuations around the centroid are rescaled to the new "
+                "temperature before the acceptance test, which removes the spring term "
+                "from the acceptance criterion. Requires one force evaluation per "
+                "system for every attempted pair. Pairs are nearest neighbours in "
+                "temperature space, or random pairs with probability frac_rand. "
+                "If False, standard REMD is used and all pairs are attempted.",
+            },
+        ),
+        "frac_rand": (
+            InputValue,
+            {
+                "dtype": float,
+                "default": 0.0,
+                "help": "Only used with srescale. Probability (0 to 1) of attempting "
+                "exchanges between random pairs instead of nearest-neighbour pairs "
+                "in temperature space.",
+            },
+        ),
         "swapfile": (
             InputValue,
             {
@@ -78,6 +102,8 @@ class InputReplicaExchange(InputDictionary):
         self.stride.store(remd.stride)
         self.repindex.store(remd.repindex)
         self.krescale.store(remd.rescalekin)
+        self.srescale.store(remd.srescale)
+        self.frac_rand.store(remd.frac_rand)
         self.swapfile.store(remd.swapfile)
 
     def fetch(self):

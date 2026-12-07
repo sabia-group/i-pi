@@ -1,0 +1,51 @@
+<simulation verbosity='low'>
+  <output prefix='simulation'>
+    <properties stride='1' filename='out'> [ step, conserved, temperature{kelvin}, potential, kinetic_cv, ensemble_temperature ] </properties>
+    <trajectory filename='pos' stride='1'> positions </trajectory>
+  </output>
+  <total_steps>20</total_steps>
+  <prng>
+    <seed>31415</seed>
+  </prng>
+  <ffsocket name='harm' mode='unix' pbc='false'>
+    <address>localhost</address>
+  </ffsocket>
+  <system_template>
+    <labels> [ IDX, TEMP ] </labels>
+    <instance> [ 0, 250 ] </instance>
+    <instance> [ 1, 270 ] </instance>
+    <instance> [ 2, 290 ] </instance>
+    <instance> [ 3, 310 ] </instance>
+    <template>
+      <system prefix='IDX'>
+        <initialize nbeads='4'>
+          <file mode='xyz'> init.xyz </file>
+          <cell mode='abc' units='angstrom'> [100, 100, 100] </cell>
+          <velocities mode='thermal' units='kelvin'> TEMP </velocities>
+        </initialize>
+        <forces>
+          <force forcefield='harm'> </force>
+        </forces>
+        <motion mode='dynamics'>
+          <fixcom> False </fixcom>
+          <dynamics mode='nvt'>
+            <timestep units='femtosecond'> 0.5 </timestep>
+            <thermostat mode='pile_g'>
+              <tau units='femtosecond'> 100 </tau>
+            </thermostat>
+          </dynamics>
+        </motion>
+        <ensemble>
+          <temperature units='kelvin'> TEMP </temperature>
+        </ensemble>
+      </system>
+    </template>
+  </system_template>
+  <smotion mode='remd'>
+    <remd>
+      <stride> 1 </stride>
+      <srescale> True </srescale>
+      <frac_rand> 0.5 </frac_rand>
+    </remd>
+  </smotion>
+</simulation>
